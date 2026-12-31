@@ -1,4 +1,4 @@
-"""Three-tier Hybrid Execution Router: L1 Structured -> L2 Sparse Vision -> L3 Verify & HITL."""
+"""Three-tier Hybrid Execution Router: L1 Structured + Diff -> L2 Sparse Vision -> L3 Verify & HITL."""
 
 from __future__ import annotations
 
@@ -9,10 +9,11 @@ from .browser_backend import BrowserBackend, VisionLocator
 from .desktop_backend import WindowsDesktopBackend
 from .models import ActionSpec, CompactSnapshot, ExecutionResult
 from .safety import detect_hitl
+from .snapshot import IncrementalDiffTracker, SnapshotDiff
 
 
 class HybridUseEngine:
-    """Core hybrid Computer/Browser Use engine with telemetry and safety guardrails."""
+    """Core hybrid Computer/Browser Use engine with KV-friendly diffing, telemetry, and safety guardrails."""
 
     def __init__(
         self,
@@ -28,6 +29,7 @@ class HybridUseEngine:
             vision_locator=vision_locator,
         )
         self.desktop = WindowsDesktopBackend()
+        self.diff_tracker = IncrementalDiffTracker()
         self.metrics: Dict[str, Any] = {
             "total_batches": 0,
             "total_steps": 0,
@@ -36,6 +38,7 @@ class HybridUseEngine:
             "total_write_retries": 0,
             "total_hitl_pauses": 0,
             "total_snapshot_tokens": 0,
+            "total_diff_tokens": 0,
         }
 
     def start(self) -> None:
@@ -43,6 +46,7 @@ class HybridUseEngine:
 
     def stop(self) -> None:
         self.browser.stop()
+        self.diff_tracker.reset()
 
     def __enter__(self) -> "HybridUseEngine":
         self.start()
@@ -51,9 +55,11 @@ class HybridUseEngine:
     def __exit__(self, *args) -> None:
         self.stop()
 
-    def navigate(self, url: str) -> CompactSnapshot:
-        snap = self.browser.navigate(url)
+    def navigate(self, url: str, settle_ms: int = 0) -> CompactSnapshot:
+        snap = self.browser.navigate(url, settle_ms=settle_ms)
         self.metrics["total_snapshot_tokens"] += snap.estimated_tokens
+        diff = self.diff_tracker.compute(snap)
+        self.metrics["total_diff_tokens"] += diff.estimated_tokens
         return snap
 
     def snapshot(self) -> CompactSnapshot:
@@ -61,7 +67,19 @@ class HybridUseEngine:
         self.metrics["total_snapshot_tokens"] += snap.estimated_tokens
         return snap
 
-    def execute_batch(self, actions: List[ActionSpec]) -> ExecutionResult:
+    def snapshot_diff(self) -> SnapshotDiff:
+        """Return KV-prefix-friendly incremental UI diff since last observation."""
+        snap = self.browser.snapshot()
+        diff = self.diff_tracker.compute(snap)
+        self.metrics["total_diff_tokens"] += diff.estimated_tokens
+        return diff
+
+    def execute_batch(
+        self,
+        actions: List[ActionSpec],
+        task_constraints: Optional[Dict[str, Any]] = None,
+        settle_after_ms: int = 0,
+    ) -> ExecutionResult:
         """Execute a batch of actions in a single LLM round with L2 fallback & L3 guardrails."""
         t0 = time.perf_counter()
         self.metrics["total_batches"] += 1
@@ -70,8 +88,8 @@ class HybridUseEngine:
         snap = self.browser.snapshot()
         self.metrics["total_snapshot_tokens"] += snap.estimated_tokens
 
-        # L3 Pre-execution HITL Gate
-        hitl = detect_hitl(snap, actions)
+        # L3 Pre-execution E4 Safety & HITL Gate
+        hitl = detect_hitl(snap, actions, task_constraints=task_constraints)
         if hitl is not None:
             self.metrics["total_hitl_pauses"] += 1
             return ExecutionResult(
@@ -102,7 +120,6 @@ class HybridUseEngine:
                 try:
                     self.browser.perform_structured(action)
                 except Exception as exc:
-                    # L2 automatic sparse vision fallback when structured action fails and blindspot exists
                     if snap.visual_blindspots:
                         info = self.browser.perform_sparse_vision_click(
                             ref=snap.visual_blindspots[0].ref,
@@ -126,6 +143,9 @@ class HybridUseEngine:
 
             steps_done += 1
             self.metrics["total_steps"] += 1
+
+            if settle_after_ms > 0:
+                self.browser.wait_for_dom_settled(max_wait_ms=settle_after_ms)
 
             # L3 Post-Action Write Verification (anti-false-success)
             if action.verify_text:

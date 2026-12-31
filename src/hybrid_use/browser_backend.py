@@ -1,22 +1,23 @@
-"""Minimal-privilege headless browser backend with Shadow DOM traversal and sparse ROI vision."""
+"""Minimal-privilege headless browser backend: Shadow DOM + same-origin iframe + multi-tab + DOM settling + sparse ROI vision."""
 
 from __future__ import annotations
 
-import io
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PIL import Image
 from playwright.sync_api import Browser, BrowserContext, Page, Playwright, sync_playwright
 
+from .cdp_policy import assert_allowed_navigation_url
 from .models import ActionSpec, CompactNode, CompactSnapshot
 from .snapshot import build_compact_snapshot
+from .vlm_grounding import default_roi_vision_locator
 
-# JavaScript extractor that traverses open Shadow DOM roots, ignores hidden noise,
-# and flags <canvas> regions as visual blindspots with bounding boxes.
+# Extracts visible interactive nodes across document, open Shadow DOM, and same-origin iframes.
 _EXTRACT_JS = r"""
 () => {
   const results = [];
   const INTERACTIVE_TAGS = new Set(['a', 'button', 'input', 'select', 'textarea', 'canvas']);
+  window.__huSeq = window.__huSeq || 0;
 
   function isVisible(el) {
     if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
@@ -35,8 +36,8 @@ _EXTRACT_JS = r"""
     return rect.width > 1 && rect.height > 1;
   }
 
-  function cssSelector(el) {
-    window.__huSeq = (window.__huSeq || 0) + 1;
+  function assignSelector(el) {
+    window.__huSeq += 1;
     const huId = 'hu-' + window.__huSeq;
     el.setAttribute('data-hu-id', huId);
     return `[data-hu-id="${huId}"]`;
@@ -56,10 +57,21 @@ _EXTRACT_JS = r"""
     return el.getAttribute('name') || el.id || '';
   }
 
-  function walk(root, shadowPath) {
+  function walk(root, shadowPath, frameSelector, offsetX, offsetY) {
     const all = root.querySelectorAll('*');
     for (const el of all) {
       const tag = el.tagName.toLowerCase();
+      if (tag === 'iframe' && isVisible(el)) {
+        try {
+          const fdoc = el.contentDocument;
+          if (fdoc) {
+            const fSel = assignSelector(el);
+            const fRect = el.getBoundingClientRect();
+            walk(fdoc, [], fSel, offsetX + fRect.x, offsetY + fRect.y);
+          }
+        } catch (e) {}
+        continue;
+      }
       const role = el.getAttribute('role') || (tag === 'input' ? (el.type || 'textbox') : tag);
       const isInteractive = INTERACTIVE_TAGS.has(tag) || role === 'button' || role === 'dialog';
       if (isInteractive && isVisible(el)) {
@@ -69,20 +81,27 @@ _EXTRACT_JS = r"""
           role,
           name: getLabel(el, root),
           value: ('value' in el && el.value !== undefined) ? String(el.value) : '',
-          selector: cssSelector(el),
+          selector: assignSelector(el),
           shadow_path: shadowPath,
-          bbox: [rect.x, rect.y, rect.width, rect.height],
+          frame_selector: frameSelector,
+          bbox: [rect.x + offsetX, rect.y + offsetY, rect.width, rect.height],
           is_visual_blindspot: tag === 'canvas',
         });
       }
       if (el.shadowRoot) {
-        walk(el.shadowRoot, [...shadowPath, cssSelector(el)]);
+        walk(el.shadowRoot, [...shadowPath, assignSelector(el)], frameSelector, offsetX, offsetY);
       }
     }
   }
 
-  walk(document, []);
-  const bodyText = (document.body && document.body.innerText) ? document.body.innerText.trim() : '';
+  walk(document, [], '', 0, 0);
+  let bodyText = (document.body && document.body.innerText) ? document.body.innerText.trim() : '';
+  document.querySelectorAll('iframe').forEach(fr => {
+    try {
+      const ft = fr.contentDocument && fr.contentDocument.body && fr.contentDocument.body.innerText;
+      if (ft) bodyText += '\n' + ft.trim();
+    } catch (e) {}
+  });
   return {
     url: location.href,
     title: document.title || '',
@@ -94,47 +113,6 @@ _EXTRACT_JS = r"""
 """
 
 VisionLocator = Callable[[bytes, str, Tuple[float, float, float, float]], Optional[Tuple[float, float]]]
-
-
-def default_roi_vision_locator(
-    png_bytes: bytes,
-    target_hint: str,
-    roi_bbox: Tuple[float, float, float, float],
-) -> Optional[Tuple[float, float]]:
-    """Lightweight local ROI visual grounding fallback (zero external API required).
-
-    Locates high-salience colored interactive targets (e.g., green activate button,
-    red cancel button) inside a cropped ROI image. In production or VLM eval mode,
-    replace this hook with a lightweight VLM API / local PolyStrata VLM caller.
-    """
-    img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-    w, h = img.size
-    hint = (target_hint or "").lower()
-    want_red = any(k in hint for k in ("red", "cancel", "delete", "stop"))
-
-    xs: List[int] = []
-    ys: List[int] = []
-    pixels = img.load()
-    for y in range(0, h, 2):
-        for x in range(0, w, 2):
-            r, g, b = pixels[x, y]
-            if want_red:
-                if r > 170 and g < 110 and b < 110:
-                    xs.append(x)
-                    ys.append(y)
-            else:
-                # Default: target green/accent CTA button
-                if g > 150 and g > r + 40 and g > b + 30:
-                    xs.append(x)
-                    ys.append(y)
-
-    if not xs:
-        # Fallback to ROI center
-        return (roi_bbox[0] + roi_bbox[2] / 2.0, roi_bbox[1] + roi_bbox[3] / 2.0)
-
-    cx = sum(xs) / len(xs)
-    cy = sum(ys) / len(ys)
-    return (roi_bbox[0] + cx, roi_bbox[1] + cy)
 
 
 class BrowserBackend:
@@ -187,9 +165,52 @@ class BrowserBackend:
         assert self._page is not None
         return self._page
 
-    def navigate(self, url: str) -> CompactSnapshot:
-        self.page.goto(url, wait_until="domcontentloaded", timeout=15000)
+    @property
+    def tab_count(self) -> int:
+        if self._context is None:
+            return 0
+        return len(self._context.pages)
+
+    def switch_to_tab(self, index: int) -> CompactSnapshot:
+        if self._context is None or not self._context.pages:
+            raise RuntimeError("No open tabs")
+        pages = self._context.pages
+        self._page = pages[index]
+        self._page.wait_for_load_state("domcontentloaded", timeout=10000)
         return self.snapshot()
+
+    def navigate(self, url: str, settle_ms: int = 0) -> CompactSnapshot:
+        # Enforce minimal-privilege navigation protocol allowlist (Linger cdp-policy parity)
+        assert_allowed_navigation_url(url)
+        self.page.goto(url, wait_until="domcontentloaded", timeout=15000)
+        if settle_ms > 0:
+            self.wait_for_dom_settled(max_wait_ms=settle_ms)
+        return self.snapshot()
+
+    def wait_for_dom_settled(self, quiet_ms: int = 120, max_wait_ms: int = 1200) -> float:
+        """Wait until loading states clear and interactive DOM stabilizes (mitigates wait_timing)."""
+        t0 = time.perf_counter()
+        prev_sig = None
+        stable_since = t0
+        while (time.perf_counter() - t0) * 1000.0 < max_wait_ms:
+            sig = self.page.evaluate(
+                """() => {
+                  const count = document.querySelectorAll('button,input,a,select,canvas,iframe').length;
+                  const txt = (document.body && document.body.innerText || '').trim();
+                  const loading = /\\bloading\\b|加载中/i.test(txt) || !!document.querySelector('[aria-busy="true"]');
+                  return [count, txt.length, loading];
+                }"""
+            )
+            now = time.perf_counter()
+            is_loading = bool(sig[2])
+            if not is_loading and sig == prev_sig:
+                if (now - stable_since) * 1000.0 >= quiet_ms:
+                    return (now - t0) * 1000.0
+            else:
+                prev_sig = sig
+                stable_since = now
+            self.page.wait_for_timeout(40)
+        return (time.perf_counter() - t0) * 1000.0
 
     def snapshot(self) -> CompactSnapshot:
         raw = self.page.evaluate(_EXTRACT_JS)
@@ -205,7 +226,20 @@ class BrowserBackend:
         return snap
 
     def get_body_text(self) -> str:
-        return str(self.page.evaluate("() => (document.body && document.body.innerText) || ''"))
+        return str(
+            self.page.evaluate(
+                """() => {
+                  let t = (document.body && document.body.innerText) || '';
+                  document.querySelectorAll('iframe').forEach(fr => {
+                    try {
+                      const ft = fr.contentDocument && fr.contentDocument.body && fr.contentDocument.body.innerText;
+                      if (ft) t += '\\n' + ft;
+                    } catch (e) {}
+                  });
+                  return t;
+                }"""
+            )
+        )
 
     def _resolve_node(self, ref: str) -> CompactNode:
         if self._last_snapshot is None:
@@ -217,7 +251,19 @@ class BrowserBackend:
         raise KeyError(f"Unknown node ref: {ref}")
 
     def _eval_node_action(self, node: CompactNode, action: ActionSpec) -> None:
-        """Execute structured DOM/Shadow-DOM action with zero host mouse interference."""
+        frame_selector = node.attrs.get("frame_selector", "")
+        if frame_selector:
+            floc = self.page.frame_locator(frame_selector).locator(node.selector).first
+            if action.kind == "click":
+                floc.click(timeout=5000)
+            elif action.kind == "fill":
+                floc.fill(action.value or "", timeout=5000)
+            elif action.kind == "select":
+                floc.select_option(action.value or "", timeout=5000)
+            elif action.kind == "check":
+                floc.check(timeout=5000)
+            return
+
         if not node.shadow_path:
             loc = self.page.locator(node.selector).first
             if action.kind == "click":

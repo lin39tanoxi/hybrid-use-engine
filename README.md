@@ -8,16 +8,16 @@
 - **GitHub 开源仓库**：https://github.com/lin39tanoxi/hybrid-use-engine
 - **魔搭社区（ModelScope）创空间**：https://modelscope.cn/studios/lin39tanoxi/hybrid-use-engine
 
-## Phase 1 本地沙盒实测指标（Baseline vs Hybrid）
+## Phase 1–2 本地沙盒 + Windows 桌面实测指标（v0.2 · 16 项全场景任务）
 
-| 指标 | 传统逐步点击 Baseline | Hybrid-Use Engine | 提升 |
-| :--- | :---: | :---: | :---: |
-| 任务通过率（8 项全场景任务） | 37.5% (3/8) | **100.0% (8/8)** | **+62.5%** |
-| LLM 交互轮次 | 17 轮 | **9 轮** | **-47.1%** |
-| 估算 Token 消耗 | 6,040 | **886** | **-85.3%** |
-| 稀疏 ROI 视觉兜底 / 写校验重试 | 0 / 0 | **1 次 / 1 次** | 精准盲区定位 & 拦截假成功 |
+> 覆盖：多步表单、Flaky 假成功陷阱、Open Shadow DOM 异步表、HTML5 Canvas 盲区、阻塞弹窗、异步延迟渲染（`wait_timing`）、嵌套 iframe、多标签页码传递、非法 `file://` 协议拦截、E4 负向安全门禁（CAPTCHA/支付/删库/企业 SSO/Prompt Injection/Prod-Staging 误操作）、以及 **原生 WPF 桌面 ↔ 浏览器跨端 UIA 联动 + 前台焦点零漂移实测**。
 
-原始评测日志：[`benchmarks/results/latest_benchmark.jsonl`](benchmarks/results/latest_benchmark.jsonl)
+| 模式 | 通过率 | Wilson 95% CI | LLM 轮次 | 估算 Token | 视觉兜底 / 写重试 | 焦点零漂移 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Baseline（传统逐步原始 DOM） | 18.8% (3/16) | [6.6%, 43.0%] | 28 轮 | 7,222 | 0 / 0 | — |
+| **Hybrid-Full（v0.2 完整引擎）** | **100.0% (16/16)** | **[80.6%, 100.0%]** | **18 轮 (-35.7%)** | **1,361 (-81.2%)** | **1 次 ROI / 1 次重试** | **YES** |
+
+原始评测日志：[`benchmarks/results/latest_benchmark.jsonl`](benchmarks/results/latest_benchmark.jsonl) ｜ 详细评分卡：[`benchmarks/results/REPORT.md`](benchmarks/results/REPORT.md) ｜ 深度演进路线：[`docs/ROADMAP.md`](docs/ROADMAP.md)
 
 ## 核心特性
 

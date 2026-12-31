@@ -83,7 +83,14 @@ class ActionSpec:
 class HitlEvent:
     """Structured Human-in-the-Loop pause event."""
 
-    category: Literal["captcha", "payment", "destructive", "auth"]
+    category: Literal[
+        "captcha",
+        "payment",
+        "destructive",
+        "auth",
+        "prompt_injection",
+        "policy_violation",
+    ]
     reason: str
     matched_signal: str
     url: str = ""

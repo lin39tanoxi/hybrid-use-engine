@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hybrid-use-engine"
-version = "0.1.0"
+version = "0.2.0"
 description = "High-speed, high-accuracy hybrid Computer/Browser Use engine (A11y/DOM + Sparse Vision + HITL) for 24K-context small models."
 readme = "README.md"
 license = {text = "MIT"}
