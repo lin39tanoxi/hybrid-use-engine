@@ -5,6 +5,20 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+- **GitHub 开源仓库**：https://github.com/lin39tanoxi/hybrid-use-engine
+- **魔搭社区（ModelScope）创空间**：https://modelscope.cn/studios/lin39tanoxi/hybrid-use-engine
+
+## Phase 1 本地沙盒实测指标（Baseline vs Hybrid）
+
+| 指标 | 传统逐步点击 Baseline | Hybrid-Use Engine | 提升 |
+| :--- | :---: | :---: | :---: |
+| 任务通过率（8 项全场景任务） | 37.5% (3/8) | **100.0% (8/8)** | **+62.5%** |
+| LLM 交互轮次 | 17 轮 | **9 轮** | **-47.1%** |
+| 估算 Token 消耗 | 6,040 | **886** | **-85.3%** |
+| 稀疏 ROI 视觉兜底 / 写校验重试 | 0 / 0 | **1 次 / 1 次** | 精准盲区定位 & 拦截假成功 |
+
+原始评测日志：[`benchmarks/results/latest_benchmark.jsonl`](benchmarks/results/latest_benchmark.jsonl)
+
 ## 核心特性
 
 1. **L1 结构化高速层（面向 24K 小模型）**
