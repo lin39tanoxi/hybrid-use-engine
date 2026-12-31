@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hybrid-use-engine"
+version = "0.1.0"
+description = "High-speed, high-accuracy hybrid Computer/Browser Use engine (A11y/DOM + Sparse Vision + HITL) for 24K-context small models."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "playwright>=1.45.0",
+    "Pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+desktop-win = ["uiautomation>=2.0.18"]
+mcp = ["mcp>=1.0.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+hybrid-use-mcp = "hybrid_use.mcp_server:main"
+hybrid-use-bench = "benchmarks.runner:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
